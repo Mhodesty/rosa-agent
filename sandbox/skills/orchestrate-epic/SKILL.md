@@ -5,10 +5,12 @@ description: Orchestrate parallel implementation of a Jira epic's stories by lau
 
 # Orchestrate epic: parallel sandbox agents with review/merge coordination
 
-**This skill runs on a laptop (or any host with `openshellctl`), NOT
-inside a sandbox.** It requires interactive vault OIDC login, Claude
-Code's `run_in_background`, a human for review feedback, and egress to
-the OpenShell gateway. Child sandboxes cannot create nested sandboxes.
+**This skill runs inside a sandbox with the `openshell` provider
+attached.** The provider injects `OPENSHELL_OIDC_CLIENT_SECRET` via
+OIDC `client_credentials`, enabling the orchestrator to mint its own
+gateway token and create child sandboxes. It requires Claude Code's
+`run_in_background`, a human for review feedback, and `NESTED_*` env
+vars for gateway/OIDC configuration.
 
 You are the orchestrator ("Master Control"). You launch one sandbox agent
 per actionable story in the epic, monitor them, coordinate review fixups,
@@ -38,17 +40,20 @@ Subcommands:
 
 ## Prerequisites
 
-This skill runs on a **laptop** (not inside a sandbox):
+This skill runs inside a **sandbox** with the `openshell` provider:
 
-1. `openshellctl` on PATH
-2. Vault OIDC session active — tokens expire in **minutes**;
-   refresh with `vault login -method=oidc -non-interactive -no-print`.
-   All `openshellctl` calls must go through the `_osctl` wrapper (defined
-   in Phase 1) which sets the vault env vars.
-3. A local checkout of this repo (for the template file)
-4. Jira API access (via the `jira` skill's curl helpers, or shim-mcp)
-5. `gh` CLI for PR monitoring
-6. The epic key that defines the scope
+1. `openshellctl` on PATH (included in the sandbox image)
+2. The `openshell` provider attached — injects `OPENSHELL_OIDC_CLIENT_SECRET`
+3. `NESTED_*` env vars set at sandbox creation time:
+   - `NESTED_GATEWAY_ENDPOINT` — gateway gRPC endpoint
+   - `NESTED_OIDC_ISSUER` — Keycloak realm URL
+   - `NESTED_OIDC_CLIENT_ID` — service account client ID
+   - `NESTED_OIDC_AUDIENCE` — audience for token requests
+4. Gateway registered (one-time, see Phase 1)
+5. A clone of the repo (for the template file)
+6. Jira API access (via the `jira` skill's curl helpers)
+7. `gh` CLI for PR monitoring
+8. The epic key that defines the scope
 
 ## Labels
 
@@ -130,20 +135,24 @@ override the base or per-child keys.
 
 ## Phase 1 — Parallel implementation
 
-Define the vault wrapper and session variables before launching any sandboxes:
+Register the gateway once per session. The `OPENSHELL_OIDC_CLIENT_SECRET`
+env var is already set by the `openshell` provider; `openshellctl` reads
+it automatically for `client_credentials` token minting. The `NESTED_*`
+env vars carry non-secret OIDC configuration (the `OPENSHELL_*` prefix is
+reserved and rejected by both `openshellctl` and the gateway):
 
 ```shell
-_osctl() {
-  OPENSHELL_VAULT_KV_MOUNT=osd-sre OPENSHELL_VAULT_KV_PATH=rosa-agent \
-  OPENSHELL_VAULT_FIELD_PREFIX=hypershell "$@"
-}
+GATEWAY_NAME="rosa-agent"
+openshellctl gateway add "$GATEWAY_NAME" "$NESTED_GATEWAY_ENDPOINT" \
+  --oidc-issuer "$NESTED_OIDC_ISSUER" \
+  --oidc-client-id "$NESTED_OIDC_CLIENT_ID" \
+  --oidc-audience "$NESTED_OIDC_AUDIENCE"
+openshellctl -g "$GATEWAY_NAME" whoami  # verify connectivity
 ```
 
 Set session variables:
 
 ```shell
-# TEMPLATE must point to noninteractive-keep.yaml in YOUR local checkout.
-# openshellctl reads this file locally and uploads it when creating the sandbox.
 TEMPLATE="$(git rev-parse --show-toplevel)/sandbox/templates/noninteractive-keep.yaml"
 MODEL="claude-sonnet-4-6"
 EPIC="<EPIC-KEY>"  # e.g. ROSAENG-12345
@@ -164,7 +173,7 @@ _run_sandbox() {  # usage: _run_sandbox <KEY> <type> <prompt> [name-suffix]
   local -a args
   mapfile -d '' args < <(printf '%s' "$json" | jq -j '.[] + "\u0000"')
   [[ ${#args[@]} -gt 0 ]] || { echo "error: sandbox-create-args produced no arguments" >&2; return 1; }
-  _osctl openshellctl "${args[@]}"
+  openshellctl -g "$GATEWAY_NAME" "${args[@]}"
 }
 ```
 
@@ -189,17 +198,13 @@ _run_sandbox <KEY> implementation "/implement-ticket <KEY>"
   check if the name is already in use by another run:
 
   ```shell
-  _osctl openshellctl sandbox get <name> --output json 2>/dev/null \
+  openshellctl -g "$GATEWAY_NAME" sandbox get <name> --output json 2>/dev/null \
     | jq -r '.metadata.labels["run-id"] // "none"'
   ```
 
   Only proceed with `--replace` if the existing sandbox's `run-id` matches
   `$RUN_ID` or the sandbox doesn't exist. If it belongs to another run,
   stop and ask the human.
-- **Vault tokens expire in minutes.** Refresh proactively:
-  `vault login -method=oidc -non-interactive -no-print`.
-  If SSO is also expired, notify the human. All `openshellctl` calls go
-  through `_osctl` which sets the vault env vars.
 
 ### Monitoring obligation
 
@@ -209,10 +214,10 @@ to ask "status?":
 - Poll only this run's sandboxes using the label selector:
 
   ```shell
-  _osctl openshellctl sandbox list --selector "run-id=$RUN_ID" --output json
+  openshellctl -g "$GATEWAY_NAME" sandbox list --selector "run-id=$RUN_ID" --output json
   ```
 
-- Use `_osctl openshellctl sandbox get <name> --output json` for structured status
+- Use `openshellctl -g "$GATEWAY_NAME" sandbox get <name> --output json` for structured status
 - When a sandbox completes, immediately check for new PRs
 - Track ALL sandboxes concurrently, not just the most recent
 - Proactively report completions and issues
@@ -247,13 +252,14 @@ When the human provides PR review feedback:
 ## Phase 3 — Merge conflict coordination
 
 1. **Merge conflict-free PRs first** — conflicts compound with each merge
-2. After each merge, check remaining PRs:
+2. After each merge, check remaining PRs (use REST — `gh pr view` is
+   GraphQL and blocked in sandboxes):
 
    ```shell
-   gh pr view <N> --repo <owner/repo> --json mergeable,mergeStateStatus
+   gh api repos/<owner>/<repo>/pulls/<N> | jq '{mergeable, mergeable_state}'
    ```
 
-   Values: `MERGEABLE|CONFLICTING`, `CLEAN|DIRTY|UNSTABLE|BLOCKED`
+   `mergeable`: `true|false|null`; `mergeable_state`: `clean|dirty|unstable|blocked|unknown`
 3. For conflicting PRs, combine rebase + any pending fixups into ONE sandbox
    via `_run_sandbox`:
 
@@ -333,12 +339,12 @@ wrapped in `{"body": ...}`, ready for the v3 comment endpoint.
 1. List only this run's sandboxes:
 
    ```shell
-   _osctl openshellctl sandbox list --selector "run-id=$RUN_ID"
+   openshellctl -g "$GATEWAY_NAME" sandbox list --selector "run-id=$RUN_ID"
    ```
 
 2. Delete completed sandboxes — only those you launched (filtered by run-id)
 3. Never delete sandboxes with unfamiliar names
-4. `_osctl openshellctl sandbox delete <name>`
+4. `openshellctl -g "$GATEWAY_NAME" sandbox delete <name>`
 
 ## Stuck sandbox rules
 
@@ -348,9 +354,9 @@ Run `python3 -m orchestrate_epic detect-stuck --type <type> --elapsed-minutes <N
 - `investigate` — use `sandbox exec` to diagnose:
 
   ```shell
-  _osctl openshellctl sandbox exec --name <name> -- ps aux
-  _osctl openshellctl sandbox exec --name <name> -- git -C /sandbox/<repo> status
-  _osctl openshellctl sandbox exec --name <name> -- git -C /sandbox/<repo> diff --stat
+  openshellctl -g "$GATEWAY_NAME" sandbox exec --name <name> -- ps aux
+  openshellctl -g "$GATEWAY_NAME" sandbox exec --name <name> -- git -C /sandbox/<repo> status
+  openshellctl -g "$GATEWAY_NAME" sandbox exec --name <name> -- git -C /sandbox/<repo> diff --stat
   ```
 
   The `--name` flag is REQUIRED — without it, exec hits the "last-used" sandbox.
@@ -398,4 +404,4 @@ openshellctl does NOT relay container stdout. To capture output from a
 sandbox:
 
 1. Write to a file under `/sandbox/` (NOT `/tmp/` — download restricted)
-2. `_osctl openshellctl sandbox download <name> /sandbox/<file> <local-path>`
+2. `openshellctl -g "$GATEWAY_NAME" sandbox download <name> /sandbox/<file> <local-path>`
